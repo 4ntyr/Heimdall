@@ -6,7 +6,7 @@ import re
 import time
 
 from . import crypto
-from .store import APPROVED, PENDING, SUSPENDED, Account, Store
+from .store import APPROVED, PENDING, Account, Store
 
 NICK_RE = re.compile(r"^[A-Za-z0-9_-]{2,20}$")
 MIN_PASSPHRASE = 12
@@ -106,9 +106,3 @@ def new_account_material(store: Store) -> tuple[str, str, crypto.WrappedIdentity
             return user_id, key, ident
     raise AdminError("could not allocate a user id")
 
-
-__all__ = [
-    "APPROVED", "PENDING", "SUSPENDED", "AdminError", "NICK_RE", "approve", "create_account",
-    "decrypt_note", "delete", "init_admin", "new_account_material", "note_aad", "reject",
-    "revoke", "unlock_admin",
-]

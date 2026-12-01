@@ -14,7 +14,7 @@
 # ports. State (database, TLS key, knock phrase) lives in /var/lib/heimdall.
 
 [Unit]
-Description=Heimdall netcat messaging service
+Description=Heimdall messaging service
 After=network-online.target
 Wants=network-online.target
 

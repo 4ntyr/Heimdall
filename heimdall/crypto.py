@@ -13,7 +13,8 @@ Design
 * Messages are sealed to the recipient's public key (ECIES style:
   ephemeral X25519 -> HKDF-SHA256 -> AES-256-GCM). The sender's name and the
   body are inside the ciphertext. Anyone who steals the database (including
-  the server operator at rest) sees only recipient, timestamp and ciphertext.
+  the server operator at rest) sees only recipient id, timestamp, size and
+  ciphertext.
   A message can only be decrypted while its recipient is logged in, because
   only then does the server hold the unwrapped private key in memory.
 """
@@ -56,10 +57,10 @@ _NONCE_LEN = 12
 _TAG_LEN = 16
 
 
-def derive_kek(password: str, salt: bytes, n: int = SCRYPT_N) -> bytes:
-    """Derive a 256-bit key-encryption-key from a password."""
+def derive_kek(passphrase: str, salt: bytes, n: int = SCRYPT_N) -> bytes:
+    """Derive a 256-bit key-encryption-key from a passphrase (scrypt)."""
     return hashlib.scrypt(
-        password.encode("utf-8"),
+        passphrase.encode("utf-8"),
         salt=salt,
         n=n,
         r=SCRYPT_R,
@@ -83,27 +84,27 @@ def _public_bytes(pub: X25519PublicKey) -> bytes:
     return pub.public_bytes(_RAW, serialization.PublicFormat.Raw)
 
 
-def _identity_aad(username: str) -> bytes:
-    return b"heimdall/identity/v1|" + username.encode("utf-8")
+def _identity_aad(label: str) -> bytes:
+    return b"heimdall/identity/v1|" + label.encode("utf-8")
 
 
-def create_identity(username: str, password: str, n: int | None = None) -> WrappedIdentity:
-    """Generate a fresh key pair and wrap it under ``password``."""
-    return wrap_identity(username, password, X25519PrivateKey.generate(), n)
+def create_identity(label: str, passphrase: str, n: int | None = None) -> WrappedIdentity:
+    """Generate a fresh key pair and wrap it under ``passphrase`` (used for the admin key)."""
+    return wrap_identity(label, passphrase, X25519PrivateKey.generate(), n)
 
 
 def wrap_identity(
-    username: str, password: str, private_key: X25519PrivateKey, n: int | None = None
+    label: str, passphrase: str, private_key: X25519PrivateKey, n: int | None = None
 ) -> WrappedIdentity:
-    """Wrap an existing private key (used for registration and password change)."""
+    """Wrap a private key under a passphrase-derived key."""
     n = n or SCRYPT_N
     salt = os.urandom(16)
-    kek = derive_kek(password, salt, n)
+    kek = derive_kek(passphrase, salt, n)
     raw = private_key.private_bytes(
         _RAW, serialization.PrivateFormat.Raw, serialization.NoEncryption()
     )
     nonce = os.urandom(_NONCE_LEN)
-    ct = AESGCM(kek).encrypt(nonce, raw, _identity_aad(username))
+    ct = AESGCM(kek).encrypt(nonce, raw, _identity_aad(label))
     return WrappedIdentity(
         public_key=_public_bytes(private_key.public_key()),
         salt=salt,
@@ -113,16 +114,16 @@ def wrap_identity(
 
 
 def unwrap_identity(
-    username: str, password: str, identity: WrappedIdentity
+    label: str, passphrase: str, identity: WrappedIdentity
 ) -> X25519PrivateKey | None:
-    """Return the private key, or ``None`` if the password is wrong."""
+    """Return the private key, or ``None`` if the passphrase is wrong."""
     blob = identity.wrapped_private_key
     if len(blob) < 1 + _NONCE_LEN + _TAG_LEN or blob[0] != KEY_VERSION:
         return None
-    kek = derive_kek(password, identity.salt, identity.kdf_n)
+    kek = derive_kek(passphrase, identity.salt, identity.kdf_n)
     try:
         raw = AESGCM(kek).decrypt(
-            blob[1 : 1 + _NONCE_LEN], blob[1 + _NONCE_LEN :], _identity_aad(username)
+            blob[1 : 1 + _NONCE_LEN], blob[1 + _NONCE_LEN :], _identity_aad(label)
         )
     except InvalidTag:
         return None

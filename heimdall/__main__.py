@@ -11,7 +11,7 @@ import socket
 import sys
 import time
 
-from . import admin, crypto
+from . import __version__, admin, crypto
 from .server import Config, HeimdallServer, clean, make_ssl_context
 from .store import IncompatibleDatabase, Store
 
@@ -23,8 +23,9 @@ MIN_KNOCK = 8
 def _parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="heimdall",
-        description="Server-side messaging service reachable with netcat.",
+        description="Clandestine server-side messaging service for netcat-style TLS clients.",
     )
+    p.add_argument("--version", action="version", version=f"heimdall {__version__}")
     p.add_argument("--data-dir", default=os.environ.get("HEIMDALL_DATA", "./data"),
                    help="database, TLS key and knock phrase location (default: ./data)")
     p.add_argument("--host", default="0.0.0.0", help="bind address (use :: for IPv4+IPv6)")
@@ -230,8 +231,6 @@ def cmd_serve(args) -> None:
     knock = None if args.no_knock else _KnockLoader(_ensure_knock(args))
 
     config = Config(
-        host=args.host,
-        port=args.port,
         allow_plaintext=args.allow_plaintext,
         allow_requests=not args.no_requests,
         idle_timeout=args.idle_timeout,

@@ -17,7 +17,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from heimdall import admin, crypto, server  # noqa: E402
 from heimdall.server import Config, HeimdallServer, make_ssl_context  # noqa: E402
-from heimdall.store import Store  # noqa: E402
+from heimdall.store import APPROVED, PENDING, Store  # noqa: E402
 
 crypto.SCRYPT_N = 2**12  # keep tests fast
 server.TLS_PROBE_TIMEOUT = 0.3
@@ -144,7 +144,7 @@ class ServerTestCase(unittest.TestCase):
         admin.init_admin(self.store, ADMIN_PASS)
         self.listener = socket.create_server(("127.0.0.1", 0))
         self.port = self.listener.getsockname()[1]
-        config = Config(port=self.port, **self.config_overrides)
+        config = Config(**self.config_overrides)
         self.loop = asyncio.new_event_loop()
         started = threading.Event()
         knock = (lambda: self.knock) if self.knock else None
@@ -222,7 +222,7 @@ class AccountTests(ServerTestCase):
         c = self.client()
         user_id, _ = c.request("alice", note="signal: @alice.01")
         acct = self.store.get_account(user_id)
-        self.assertEqual(acct.status, admin.PENDING)
+        self.assertEqual(acct.status, PENDING)
         self.assertNotIn(b"signal", acct.note)
         priv = admin.unlock_admin(self.store, ADMIN_PASS)
         self.assertEqual(admin.decrypt_note(priv, acct), "signal: @alice.01")
@@ -251,7 +251,7 @@ class AccountTests(ServerTestCase):
         self.client().login(token, key)
 
     def test_duplicate_nicknames_are_told_apart_by_user_id(self):
-        a1_id, a1_tok, a1_key = self.account("alice")
+        a1_id, _, _ = self.account("alice")
         a2_id, a2_tok, a2_key = self.account("Alice")
         self.assertNotEqual(a1_id, a2_id)
         b_id, b_tok, b_key = self.account("bob")
@@ -389,7 +389,7 @@ class AdminTests(unittest.TestCase):
             store = Store(os.path.join(tmp, "db"))
             user_id, key, token = admin.create_account(store, "root_ops")
             acct = store.get_account(user_id)
-            self.assertEqual(acct.status, admin.APPROVED)
+            self.assertEqual(acct.status, APPROVED)
             self.assertEqual(store.find_by_token(crypto.token_index(token)).user_id, user_id)
             admin.revoke(store, user_id)
             self.assertIsNone(store.find_by_token(crypto.token_index(token)))
@@ -406,53 +406,20 @@ class AdminTests(unittest.TestCase):
                 admin.approve(store, other_id, token=custom)
             store.close()
 
-    def test_migrates_v2_database(self):
+    def test_refuses_foreign_schema_version(self):
         import sqlite3
+
+        from heimdall.store import IncompatibleDatabase
 
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "db")
             db = sqlite3.connect(path)
-            db.executescript(V2_SCHEMA)
-            _, _, ident = crypto.new_key_identity("aaaaaaaa")
-            for uid, nick, status in (("aaaaaaaa", "alice", "approved"), ("bbbbbbbb", "bob", "pending")):
-                db.execute(
-                    "INSERT INTO accounts VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-                    (uid, nick, nick, status, ident.public_key, ident.salt,
-                     ident.wrapped_private_key, b"s", 1, b"h", None, None),
-                )
-            db.execute("INSERT INTO messages(recipient, ts, seen, blob) VALUES ('aaaaaaaa', 1, 0, x'00')")
-            db.execute("PRAGMA user_version = 2")
+            db.execute("CREATE TABLE accounts (x)")
+            db.execute("PRAGMA user_version = 7")
             db.commit()
             db.close()
-
-            store = Store(path)
-            self.assertEqual(store.get_account("aaaaaaaa").status, admin.SUSPENDED)
-            self.assertEqual(store.get_account("bbbbbbbb").status, admin.PENDING)
-            self.assertEqual(len(store.list_messages("aaaaaaaa")), 1)  # messages survive
-            store.create_account("cccccccc", "alice", ident, 1)  # nickname no longer unique
-            self.assertEqual(len(store.find_by_nickname("alice")), 2)
-            token = admin.approve(store, "aaaaaaaa")
-            self.assertEqual(store.find_by_token(crypto.token_index(token)).user_id, "aaaaaaaa")
-            store.close()
-
-
-V2_SCHEMA = """
-CREATE TABLE accounts (
-    user_id TEXT PRIMARY KEY, nickname TEXT NOT NULL, nick_key TEXT NOT NULL UNIQUE,
-    status TEXT NOT NULL CHECK (status IN ('pending', 'approved', 'suspended')),
-    public_key BLOB NOT NULL, key_salt BLOB NOT NULL, wrapped_key BLOB NOT NULL,
-    token_salt BLOB, token_n INTEGER, token_hash BLOB, requested_at INTEGER, note BLOB
-);
-CREATE TABLE messages (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    recipient TEXT NOT NULL REFERENCES accounts(user_id) ON DELETE CASCADE,
-    ts INTEGER NOT NULL, seen INTEGER NOT NULL DEFAULT 0, blob BLOB NOT NULL
-);
-CREATE TABLE admin (
-    id INTEGER PRIMARY KEY CHECK (id = 1), public_key BLOB NOT NULL, salt BLOB NOT NULL,
-    kdf_n INTEGER NOT NULL, wrapped_key BLOB NOT NULL
-);
-"""
+            with self.assertRaises(IncompatibleDatabase):
+                Store(path)
 
 
 if __name__ == "__main__":

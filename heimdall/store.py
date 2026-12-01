@@ -9,7 +9,7 @@ from dataclasses import dataclass
 
 from .crypto import WrappedIdentity
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 1
 
 PENDING = "pending"
 APPROVED = "approved"
@@ -67,33 +67,6 @@ _ACCOUNT_COLS = (
     " token_index, requested_at, note"
 )
 
-# v2 -> v3: nicknames stop being unique and the scrypt token hash becomes a
-# lookup hash. Old tokens can't be converted, so approved accounts become
-# suspended and need a fresh 'approve'. Keys and messages are kept.
-_MIGRATE_V2 = """
-CREATE TABLE accounts_v3 (
-    user_id      TEXT PRIMARY KEY,
-    nickname     TEXT NOT NULL,
-    nick_key     TEXT NOT NULL,
-    status       TEXT NOT NULL CHECK (status IN ('pending', 'approved', 'suspended')),
-    public_key   BLOB NOT NULL,
-    key_salt     BLOB NOT NULL,
-    wrapped_key  BLOB NOT NULL,
-    token_index  BLOB UNIQUE,
-    requested_at INTEGER,
-    note         BLOB
-);
-INSERT INTO accounts_v3 (user_id, nickname, nick_key, status, public_key, key_salt,
-                         wrapped_key, token_index, requested_at, note)
-    SELECT user_id, nickname, nick_key,
-           CASE status WHEN 'approved' THEN 'suspended' ELSE status END,
-           public_key, key_salt, wrapped_key, NULL, requested_at, note
-    FROM accounts;
-DROP TABLE accounts;
-ALTER TABLE accounts_v3 RENAME TO accounts;
-"""
-
-
 def _account(row) -> Account:
     return Account(
         user_id=row[0],
@@ -114,35 +87,19 @@ class Store:
         self._lock = threading.Lock()
         # timeout: the admin CLI may hold a write lock briefly while the server runs.
         self._db = sqlite3.connect(path, check_same_thread=False, isolation_level=None, timeout=10)
-        # Overwrite deleted content with zeros instead of leaving it in free pages.
+        # Zero deleted content in the database file instead of leaving it in free pages.
         self._db.execute("PRAGMA secure_delete = ON")
         self._db.execute("PRAGMA foreign_keys = ON")
         version = self._db.execute("PRAGMA user_version").fetchone()[0]
-        has_old = self._db.execute(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'users'"
-        ).fetchone()
-        if version < SCHEMA_VERSION and has_old:
+        has_tables = self._db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table'").fetchone()
+        if has_tables and version != SCHEMA_VERSION:
             self._db.close()
             raise IncompatibleDatabase(
-                f"{path} was created by an older Heimdall (password accounts). "
-                "Move it away to start fresh."
+                f"{path} has schema version {version}, expected {SCHEMA_VERSION} "
+                "(probably created by a pre-release build). Move it away to start fresh."
             )
-        if version == 2:
-            self._migrate_v2()
         self._db.executescript(_SCHEMA)
         self._db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
-
-    def _migrate_v2(self) -> None:
-        # Foreign keys must be off, otherwise dropping the old table cascades
-        # into messages.
-        self._db.execute("PRAGMA foreign_keys = OFF")
-        try:
-            self._db.executescript("BEGIN;" + _MIGRATE_V2 + "COMMIT;")
-        except Exception:
-            self._db.execute("ROLLBACK")
-            raise
-        finally:
-            self._db.execute("PRAGMA foreign_keys = ON")
 
     def close(self) -> None:
         with self._lock:

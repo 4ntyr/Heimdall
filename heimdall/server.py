@@ -71,7 +71,7 @@ commands:
   /whois <nickname>      look up user ids by nickname (nicknames can repeat)
   /inbox                 list your messages
   /read <n|all>          read message n (or all)
-  /del <n|all>           delete message n (or all), securely wiped from disk
+  /del <n|all>           delete message n (or all)
   /who                   list online users
   /join <room>           join an ephemeral room (never stored); plain text goes there
   /leave                 leave the current room
@@ -106,8 +106,6 @@ def _label(nickname: str, user_id: str) -> str:
 
 @dataclass
 class Config:
-    host: str = "0.0.0.0"
-    port: int = 56
     allow_plaintext: bool = False
     allow_requests: bool = True
     idle_timeout: int = 1800
