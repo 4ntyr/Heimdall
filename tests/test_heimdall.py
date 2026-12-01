@@ -260,8 +260,10 @@ class AccountTests(ServerTestCase):
         b.line("/whois alice")
         out = b.expect("check the user id:")
         self.assertIn("2 users share", out)
-        b.expect(f"alice [{a1_id}]")
-        b.expect(f"Alice [{a2_id}]")
+        b.line("/id")  # marker: everything before it is the /whois output
+        listing = b.expect("* you are")
+        self.assertIn(f"alice [{a1_id}]", listing)  # order follows the random ids
+        self.assertIn(f"Alice [{a2_id}]", listing)
         b.line(f"/msg {a2_id} for the second alice only")
         b.expect("stored encrypted")
         self.assertEqual(len(self.store.list_messages(a2_id)), 1)
