@@ -233,3 +233,7 @@ tests/
 ```bash
 python3 -m unittest discover -v tests
 ```
+
+## License
+
+MIT. See [LICENSE](LICENSE).
