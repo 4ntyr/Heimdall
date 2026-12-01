@@ -55,7 +55,7 @@ def _parser() -> argparse.ArgumentParser:
     sub.add_parser("pending", help="list access requests with their decrypted contact notes")
     a = sub.add_parser("approve", help="approve a request and issue its access token")
     a.add_argument("user_id")
-    a.add_argument("--token", help="set this token instead of generating one")
+    a.add_argument("--token", help="set this token (min 24 chars) instead of generating one")
     r = sub.add_parser("reject", help="reject (delete) a pending request")
     r.add_argument("user_id")
     v = sub.add_parser("revoke", help="revoke an account's access token (suspends it)")

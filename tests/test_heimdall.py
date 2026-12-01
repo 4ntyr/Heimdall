@@ -20,7 +20,6 @@ from heimdall.server import Config, HeimdallServer, make_ssl_context  # noqa: E4
 from heimdall.store import Store  # noqa: E402
 
 crypto.SCRYPT_N = 2**12  # keep tests fast
-crypto.TOKEN_N = 2**12
 server.TLS_PROBE_TIMEOUT = 0.3
 server.KNOCK_TIMEOUT = 1
 server.REVOCATION_CHECK_INTERVAL = 0.2
@@ -47,10 +46,9 @@ class CryptoTests(unittest.TestCase):
         self.assertIsNone(crypto.parse_secret("not a key!"))
         self.assertIsNone(crypto.parse_secret("ABCD"))
 
-    def test_token_hash(self):
-        th = crypto.hash_token("ABCD-EFGH-IJKL")
-        self.assertTrue(crypto.verify_token("abcdefghijkl", th))
-        self.assertFalse(crypto.verify_token("abcdefghijkm", th))
+    def test_token_index_normalizes(self):
+        self.assertEqual(crypto.token_index("ABCD-EFGH-IJKL"), crypto.token_index("abcd efgh ijkl"))
+        self.assertNotEqual(crypto.token_index("ABCD-EFGH-IJKL"), crypto.token_index("ABCD-EFGH-IJKM"))
 
     def test_seal_open(self):
         _, priv, ident = crypto.new_key_identity("bobbobbo")
@@ -120,11 +118,9 @@ class LineClient:
         key = re.search(r"key     : (\S+)", out).group(1)
         return user_id, key
 
-    def login(self, user_id: str, token: str, key: str, ok: bool = True) -> None:
+    def login(self, token: str, key: str, ok: bool = True) -> None:
         self.expect("[q]uit? ")
         self.line("l")
-        self.expect("user id: ")
-        self.line(user_id)
         self.expect("access token: ")
         self.line(token)
         self.expect("key: ")
@@ -246,44 +242,59 @@ class AccountTests(ServerTestCase):
         s.expect("key: ")
         s.line(key)
         s.expect("PENDING")
-        s.login(user_id, "AAAA-BBBB-CCCC-DDDD", key, ok=False)
+        s.login("AAAA-BBBB-CCCC-DDDD", key, ok=False)
 
-    def test_login_needs_all_three(self):
+    def test_login_needs_token_and_key(self):
         user_id, token, key = self.account("alice")
-        self.client().login(user_id, token, crypto.generate_secret(), ok=False)
-        self.client().login(user_id, crypto.generate_secret(), key, ok=False)
-        self.client().login(user_id, token, key)
+        self.client().login(token, crypto.generate_secret(), ok=False)
+        self.client().login(crypto.generate_secret(), key, ok=False)
+        self.client().login(token, key)
 
-    def test_nickname_unique(self):
-        self.account("alice")
-        c = self.client()
-        c.expect("[q]uit? ")
-        c.line("r")
-        c.expect("chars): ")
-        c.line("ALICE")
-        c.expect("nickname unavailable")
+    def test_duplicate_nicknames_are_told_apart_by_user_id(self):
+        a1_id, a1_tok, a1_key = self.account("alice")
+        a2_id, a2_tok, a2_key = self.account("Alice")
+        self.assertNotEqual(a1_id, a2_id)
+        b_id, b_tok, b_key = self.account("bob")
+        b = self.client()
+        b.login(b_tok, b_key)
+        b.line("/whois alice")
+        out = b.expect("check the user id:")
+        self.assertIn("2 users share", out)
+        b.expect(f"alice [{a1_id}]")
+        b.expect(f"Alice [{a2_id}]")
+        b.line(f"/msg {a2_id} for the second alice only")
+        b.expect("stored encrypted")
+        self.assertEqual(len(self.store.list_messages(a2_id)), 1)
+        self.assertEqual(self.store.list_messages(a1_id), [])
+        # Each alice logs into her own account with her own token.
+        a2 = self.client()
+        a2.login(a2_tok, a2_key)
+        a2.line("/id")
+        a2.expect(f"Alice [{a2_id}]")
+        a2.line("/read 1")
+        a2.expect("for the second alice only")
 
     def test_revoke_kicks_live_session(self):
         user_id, token, key = self.account("alice")
         c = self.client()
-        c.login(user_id, token, key)
+        c.login(token, key)
         admin.revoke(self.store, user_id)
         c.expect("access has been revoked")
-        self.client().login(user_id, token, key, ok=False)
+        self.client().login(token, key, ok=False)
         new_token = admin.approve(self.store, user_id)
-        self.client().login(user_id, new_token, key)
+        self.client().login(new_token, key)
 
     def test_rekey(self):
         user_id, token, key = self.account("alice")
         c = self.client()
-        c.login(user_id, token, key)
+        c.login(token, key)
         c.line("/rekey")
         c.expect("current key: ")
         c.line(key)
         out = c.expect("SAVE IT NOW")
         new_key = re.search(r"new key: (\S+)", out).group(1)
-        self.client().login(user_id, token, key, ok=False)
-        self.client().login(user_id, token, new_key)
+        self.client().login(token, key, ok=False)
+        self.client().login(token, new_key)
 
 
 class MessagingTests(ServerTestCase):
@@ -291,7 +302,7 @@ class MessagingTests(ServerTestCase):
         a_id, a_tok, a_key = self.account("alice")
         b_id, b_tok, b_key = self.account("bob")
         b = self.client()
-        b.login(b_id, b_tok, b_key)
+        b.login(b_tok, b_key)
         b.line(f"/msg {a_id} the eagle lands at dawn")
         b.expect("(stored encrypted)")
 
@@ -301,7 +312,7 @@ class MessagingTests(ServerTestCase):
         self.assertNotIn(b"bob", rows[0][3])
 
         a = self.client()
-        a.login(a_id, a_tok, a_key)
+        a.login(a_tok, a_key)
         a.line("/inbox")
         a.expect(f"bob [{b_id}]")
         a.line("/read 1")
@@ -314,9 +325,9 @@ class MessagingTests(ServerTestCase):
         a_id, a_tok, a_key = self.account("alice")
         b_id, b_tok, b_key = self.account("bob")
         a = self.client()
-        a.login(a_id, a_tok, a_key)
+        a.login(a_tok, a_key)
         b = self.client()
-        b.login(b_id, b_tok, b_key)
+        b.login(b_tok, b_key)
         b.line("/whois Alice")
         b.expect(f"alice [{a_id}]")
         b.line(f"/msg {a_id} ping")
@@ -337,14 +348,14 @@ class MessagingTests(ServerTestCase):
         b_id, b_tok, b_key = self.account("bob")
         pending_id, _ = self.client().request("carol")
         b = self.client()
-        b.login(b_id, b_tok, b_key)
+        b.login(b_tok, b_key)
         b.line(f"/msg {pending_id} hi")
         b.expect("no such user id")
 
     def test_delete_account(self):
         a_id, a_tok, a_key = self.account("alice")
         a = self.client()
-        a.login(a_id, a_tok, a_key)
+        a.login(a_tok, a_key)
         a.line("/deleteaccount")
         a.expect("current key: ")
         a.line(a_key)
@@ -377,13 +388,69 @@ class AdminTests(unittest.TestCase):
             user_id, key, token = admin.create_account(store, "root_ops")
             acct = store.get_account(user_id)
             self.assertEqual(acct.status, admin.APPROVED)
-            self.assertTrue(crypto.verify_token(token, acct.token))
+            self.assertEqual(store.find_by_token(crypto.token_index(token)).user_id, user_id)
             admin.revoke(store, user_id)
+            self.assertIsNone(store.find_by_token(crypto.token_index(token)))
             with self.assertRaises(admin.AdminError):
-                admin.approve(store, user_id, token="short")
-            admin.approve(store, user_id, token="a long custom token")
-            self.assertTrue(crypto.verify_token("A LONG CUSTOM TOKEN", store.get_account(user_id).token))
+                admin.approve(store, user_id, token="a fairly short token")
+            custom = "a long custom token for the ops team"
+            admin.approve(store, user_id, token=custom)
+            found = store.find_by_token(crypto.token_index(custom.upper()))
+            self.assertEqual(found.user_id, user_id)
+            # The same token can't be handed to a second account.
+            other_id, _, _ = admin.create_account(store, "root_ops")
+            admin.revoke(store, other_id)
+            with self.assertRaises(admin.AdminError):
+                admin.approve(store, other_id, token=custom)
             store.close()
+
+    def test_migrates_v2_database(self):
+        import sqlite3
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "db")
+            db = sqlite3.connect(path)
+            db.executescript(V2_SCHEMA)
+            _, _, ident = crypto.new_key_identity("aaaaaaaa")
+            for uid, nick, status in (("aaaaaaaa", "alice", "approved"), ("bbbbbbbb", "bob", "pending")):
+                db.execute(
+                    "INSERT INTO accounts VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (uid, nick, nick, status, ident.public_key, ident.salt,
+                     ident.wrapped_private_key, b"s", 1, b"h", None, None),
+                )
+            db.execute("INSERT INTO messages(recipient, ts, seen, blob) VALUES ('aaaaaaaa', 1, 0, x'00')")
+            db.execute("PRAGMA user_version = 2")
+            db.commit()
+            db.close()
+
+            store = Store(path)
+            self.assertEqual(store.get_account("aaaaaaaa").status, admin.SUSPENDED)
+            self.assertEqual(store.get_account("bbbbbbbb").status, admin.PENDING)
+            self.assertEqual(len(store.list_messages("aaaaaaaa")), 1)  # messages survive
+            store.create_account("cccccccc", "alice", ident, 1)  # nickname no longer unique
+            self.assertEqual(len(store.find_by_nickname("alice")), 2)
+            token = admin.approve(store, "aaaaaaaa")
+            self.assertEqual(store.find_by_token(crypto.token_index(token)).user_id, "aaaaaaaa")
+            store.close()
+
+
+V2_SCHEMA = """
+CREATE TABLE accounts (
+    user_id TEXT PRIMARY KEY, nickname TEXT NOT NULL, nick_key TEXT NOT NULL UNIQUE,
+    status TEXT NOT NULL CHECK (status IN ('pending', 'approved', 'suspended')),
+    public_key BLOB NOT NULL, key_salt BLOB NOT NULL, wrapped_key BLOB NOT NULL,
+    token_salt BLOB, token_n INTEGER, token_hash BLOB, requested_at INTEGER, note BLOB
+);
+CREATE TABLE messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    recipient TEXT NOT NULL REFERENCES accounts(user_id) ON DELETE CASCADE,
+    ts INTEGER NOT NULL, seen INTEGER NOT NULL DEFAULT 0, blob BLOB NOT NULL
+);
+CREATE TABLE admin (
+    id INTEGER PRIMARY KEY CHECK (id = 1), public_key BLOB NOT NULL, salt BLOB NOT NULL,
+    kdf_n INTEGER NOT NULL, wrapped_key BLOB NOT NULL
+);
+"""
 
 
 if __name__ == "__main__":

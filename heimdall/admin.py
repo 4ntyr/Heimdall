@@ -10,7 +10,7 @@ from .store import APPROVED, PENDING, SUSPENDED, Account, Store
 
 NICK_RE = re.compile(r"^[A-Za-z0-9_-]{2,20}$")
 MIN_PASSPHRASE = 12
-MIN_CUSTOM_TOKEN = 12
+MIN_CUSTOM_TOKEN = 24  # the token lookup hash is fast, so custom tokens must be long
 ADMIN_LABEL = "admin"
 
 
@@ -60,8 +60,12 @@ def approve(store: Store, user_id: str, token: str | None = None) -> str:
     if token is None:
         token = crypto.generate_secret()
     elif len(crypto.normalize_secret(token)) < MIN_CUSTOM_TOKEN:
-        raise AdminError(f"custom token must be at least {MIN_CUSTOM_TOKEN} characters")
-    store.set_approved(acct.user_id, crypto.hash_token(token))
+        raise AdminError(
+            f"custom token must be at least {MIN_CUSTOM_TOKEN} characters"
+            " (ignoring dashes/spaces); omit --token to generate one"
+        )
+    if not store.set_approved(acct.user_id, crypto.token_index(token)):
+        raise AdminError("that token is already in use by another account")
     return token
 
 
@@ -88,8 +92,6 @@ def create_account(store: Store, nickname: str) -> tuple[str, str, str]:
     """Create an already-approved account. Returns (user_id, key, access_token)."""
     if not NICK_RE.match(nickname):
         raise AdminError("nickname must be 2-20 chars of A-Z a-z 0-9 _ -")
-    if store.nickname_taken(nickname):
-        raise AdminError("nickname taken")
     user_id, key, ident = new_account_material(store)
     if not store.create_account(user_id, nickname, ident, int(time.time())):
         raise AdminError("could not create account")

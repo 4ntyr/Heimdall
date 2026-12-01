@@ -7,9 +7,9 @@ import sqlite3
 import threading
 from dataclasses import dataclass
 
-from .crypto import TokenHash, WrappedIdentity
+from .crypto import WrappedIdentity
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 PENDING = "pending"
 APPROVED = "approved"
@@ -19,17 +19,16 @@ _SCHEMA = """
 CREATE TABLE IF NOT EXISTS accounts (
     user_id      TEXT PRIMARY KEY,
     nickname     TEXT NOT NULL,
-    nick_key     TEXT NOT NULL UNIQUE,
+    nick_key     TEXT NOT NULL,
     status       TEXT NOT NULL CHECK (status IN ('pending', 'approved', 'suspended')),
     public_key   BLOB NOT NULL,
     key_salt     BLOB NOT NULL,
     wrapped_key  BLOB NOT NULL,
-    token_salt   BLOB,
-    token_n      INTEGER,
-    token_hash   BLOB,
+    token_index  BLOB UNIQUE,
     requested_at INTEGER,
     note         BLOB
 );
+CREATE INDEX IF NOT EXISTS accounts_by_nick ON accounts(nick_key);
 CREATE TABLE IF NOT EXISTS messages (
     id        INTEGER PRIMARY KEY AUTOINCREMENT,
     recipient TEXT NOT NULL REFERENCES accounts(user_id) ON DELETE CASCADE,
@@ -58,29 +57,52 @@ class Account:
     nickname: str
     status: str
     identity: WrappedIdentity
-    token: TokenHash | None
+    token_index: bytes | None
     requested_at: int | None
     note: bytes | None
 
 
 _ACCOUNT_COLS = (
     "user_id, nickname, status, public_key, key_salt, wrapped_key,"
-    " token_salt, token_n, token_hash, requested_at, note"
+    " token_index, requested_at, note"
 )
+
+# v2 -> v3: nicknames stop being unique and the scrypt token hash becomes a
+# lookup hash. Old tokens can't be converted, so approved accounts become
+# suspended and need a fresh 'approve'. Keys and messages are kept.
+_MIGRATE_V2 = """
+CREATE TABLE accounts_v3 (
+    user_id      TEXT PRIMARY KEY,
+    nickname     TEXT NOT NULL,
+    nick_key     TEXT NOT NULL,
+    status       TEXT NOT NULL CHECK (status IN ('pending', 'approved', 'suspended')),
+    public_key   BLOB NOT NULL,
+    key_salt     BLOB NOT NULL,
+    wrapped_key  BLOB NOT NULL,
+    token_index  BLOB UNIQUE,
+    requested_at INTEGER,
+    note         BLOB
+);
+INSERT INTO accounts_v3 (user_id, nickname, nick_key, status, public_key, key_salt,
+                         wrapped_key, token_index, requested_at, note)
+    SELECT user_id, nickname, nick_key,
+           CASE status WHEN 'approved' THEN 'suspended' ELSE status END,
+           public_key, key_salt, wrapped_key, NULL, requested_at, note
+    FROM accounts;
+DROP TABLE accounts;
+ALTER TABLE accounts_v3 RENAME TO accounts;
+"""
 
 
 def _account(row) -> Account:
-    token = None
-    if row[8] is not None:
-        token = TokenHash(bytes(row[6]), int(row[7]), bytes(row[8]))
     return Account(
         user_id=row[0],
         nickname=row[1],
         status=row[2],
         identity=WrappedIdentity(bytes(row[3]), bytes(row[4]), 0, bytes(row[5])),
-        token=token,
-        requested_at=row[9],
-        note=bytes(row[10]) if row[10] is not None else None,
+        token_index=bytes(row[6]) if row[6] is not None else None,
+        requested_at=row[7],
+        note=bytes(row[8]) if row[8] is not None else None,
     )
 
 
@@ -105,8 +127,22 @@ class Store:
                 f"{path} was created by an older Heimdall (password accounts). "
                 "Move it away to start fresh."
             )
+        if version == 2:
+            self._migrate_v2()
         self._db.executescript(_SCHEMA)
         self._db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+
+    def _migrate_v2(self) -> None:
+        # Foreign keys must be off, otherwise dropping the old table cascades
+        # into messages.
+        self._db.execute("PRAGMA foreign_keys = OFF")
+        try:
+            self._db.executescript("BEGIN;" + _MIGRATE_V2 + "COMMIT;")
+        except Exception:
+            self._db.execute("ROLLBACK")
+            raise
+        finally:
+            self._db.execute("PRAGMA foreign_keys = ON")
 
     def close(self) -> None:
         with self._lock:
@@ -147,15 +183,21 @@ class Store:
         row = self._one(f"SELECT {_ACCOUNT_COLS} FROM accounts WHERE user_id = ?", (user_id,))
         return _account(row) if row else None
 
-    def find_by_nickname(self, nickname: str) -> Account | None:
-        row = self._one(f"SELECT {_ACCOUNT_COLS} FROM accounts WHERE nick_key = ?", (nickname.lower(),))
+    def find_by_nickname(self, nickname: str) -> list[Account]:
+        """Nicknames are not unique: every account using it, oldest id order."""
+        with self._lock:
+            rows = self._db.execute(
+                f"SELECT {_ACCOUNT_COLS} FROM accounts WHERE nick_key = ? ORDER BY user_id",
+                (nickname.lower(),),
+            ).fetchall()
+        return [_account(r) for r in rows]
+
+    def find_by_token(self, token_index: bytes) -> Account | None:
+        row = self._one(f"SELECT {_ACCOUNT_COLS} FROM accounts WHERE token_index = ?", (token_index,))
         return _account(row) if row else None
 
     def user_id_exists(self, user_id: str) -> bool:
         return self._one("SELECT 1 FROM accounts WHERE user_id = ?", (user_id,)) is not None
-
-    def nickname_taken(self, nickname: str) -> bool:
-        return self._one("SELECT 1 FROM accounts WHERE nick_key = ?", (nickname.lower(),)) is not None
 
     def count_pending(self) -> int:
         return int(self._one("SELECT COUNT(*) FROM accounts WHERE status = ?", (PENDING,))[0])
@@ -173,22 +215,27 @@ class Store:
                 ).fetchall()
         return [_account(r) for r in rows]
 
-    def set_approved(self, user_id: str, token: TokenHash) -> bool:
-        """Approve (or re-approve) an account. Wipes the request note and timestamp."""
-        return (
-            self._exec(
-                "UPDATE accounts SET status = ?, token_salt = ?, token_n = ?, token_hash = ?,"
-                " note = NULL, requested_at = NULL WHERE user_id = ?",
-                (APPROVED, token.salt, token.n, token.digest, user_id),
+    def set_approved(self, user_id: str, token_index: bytes) -> bool:
+        """Approve (or re-approve) an account. Wipes the request note and timestamp.
+
+        Returns False if the account doesn't exist or the token is already in use.
+        """
+        try:
+            return (
+                self._exec(
+                    "UPDATE accounts SET status = ?, token_index = ?,"
+                    " note = NULL, requested_at = NULL WHERE user_id = ?",
+                    (APPROVED, token_index, user_id),
+                )
+                > 0
             )
-            > 0
-        )
+        except sqlite3.IntegrityError:
+            return False
 
     def set_suspended(self, user_id: str) -> bool:
         return (
             self._exec(
-                "UPDATE accounts SET status = ?, token_salt = NULL, token_n = NULL,"
-                " token_hash = NULL WHERE user_id = ? AND status = ?",
+                "UPDATE accounts SET status = ?, token_index = NULL WHERE user_id = ? AND status = ?",
                 (SUSPENDED, user_id, APPROVED),
             )
             > 0

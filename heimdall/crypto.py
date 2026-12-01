@@ -7,7 +7,9 @@ Design
   AES-256-GCM under a key derived (HKDF) from the user's 160-bit random *key*,
   which the server generates, shows once, and never stores. For the admin it
   is wrapped under a passphrase-derived (scrypt) key.
-* The admin-issued *access token* is stored only as a salted scrypt hash.
+* The admin-issued *access token* identifies the account at login and is
+  stored only as a SHA-256 lookup hash (tokens are 160-bit random, or at
+  least 24 characters when the admin picks one).
 * Messages are sealed to the recipient's public key (ECIES style:
   ephemeral X25519 -> HKDF-SHA256 -> AES-256-GCM). The sender's name and the
   body are inside the ciphertext. Anyone who steals the database (including
@@ -22,7 +24,6 @@ import base64
 import binascii
 import datetime
 import hashlib
-import hmac
 import os
 import re
 from dataclasses import dataclass
@@ -47,7 +48,6 @@ _SCRYPT_MAXMEM = 128 * 1024 * 1024
 
 KEY_VERSION = 1          # passphrase (scrypt) wrapped
 SECRET_KEY_VERSION = 2   # random-key (HKDF) wrapped
-TOKEN_N = 2**14
 SECRET_BYTES = 20        # 160-bit keys and tokens
 MSG_VERSION = 1
 
@@ -258,21 +258,9 @@ def new_key_identity(user_id: str) -> tuple[str, X25519PrivateKey, WrappedIdenti
 # ------------------------------------------------------------ access tokens
 
 
-@dataclass(frozen=True)
-class TokenHash:
-    salt: bytes
-    n: int
-    digest: bytes
-
-
-def hash_token(token: str, n: int | None = None) -> TokenHash:
-    n = n or TOKEN_N
-    salt = os.urandom(16)
-    return TokenHash(salt, n, derive_kek(normalize_secret(token), salt, n))
-
-
-def verify_token(token: str, th: TokenHash) -> bool:
-    return hmac.compare_digest(derive_kek(normalize_secret(token), th.salt, th.n), th.digest)
+def token_index(token: str) -> bytes:
+    """Lookup hash for an access token (case/dash-insensitive)."""
+    return hashlib.sha256(b"heimdall/token/v3|" + normalize_secret(token).encode("utf-8")).digest()
 
 
 # --------------------------------------------------------------------------- TLS

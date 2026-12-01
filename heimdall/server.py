@@ -48,7 +48,6 @@ AUTH_TIMEOUT = 120
 MAX_AUTH_ATTEMPTS = 3
 REQUESTS_PER_IP_PER_HOUR = 3
 MAX_WRITE_BUFFER = 256 * 1024
-KDF_CONCURRENCY = 4
 REVOCATION_CHECK_INTERVAL = 10
 _TLS_HANDSHAKE_RECORD = b"\x16"
 
@@ -69,7 +68,7 @@ BANNER = r"""
 HELP = """\
 commands:
   /msg <user_id> <text>  send a direct message (sealed to the recipient's key)
-  /whois <nickname>      look up a user id by nickname
+  /whois <nickname>      look up user ids by nickname (nicknames can repeat)
   /inbox                 list your messages
   /read <n|all>          read message n (or all)
   /del <n|all>           delete message n (or all), securely wiped from disk
@@ -245,9 +244,7 @@ class HeimdallServer:
         self._auth_failures = _FailureTracker()
         self._knock_failures = _FailureTracker()
         self._requests: dict[str, deque[float]] = defaultdict(deque)
-        self._kdf_sem = asyncio.Semaphore(KDF_CONCURRENCY)
         self._tasks: set[asyncio.Task] = set()
-        self._dummy_token = crypto.hash_token("dummy-token-for-timing")
 
     def _knock_phrase(self) -> str | None:
         return self.knock() if self.knock else None
@@ -301,8 +298,8 @@ class HeimdallServer:
                     valid = (
                         acct is not None
                         and acct.status == APPROVED
-                        and acct.token is not None
-                        and acct.token.digest == c.token_digest
+                        and acct.token_index is not None
+                        and acct.token_index == c.token_digest
                     )
                     if not valid:
                         c.send("! your access has been revoked")
@@ -519,11 +516,7 @@ class HeimdallServer:
         return False
 
     async def _login(self, c: Client) -> bool:
-        c.prompt("user id: ")
-        user_id = await c.readline(AUTH_TIMEOUT)
-        if user_id is None:
-            return False
-        user_id = user_id.lower()
+        """Log in with access token + key. The token identifies the account."""
         token = await self._read_secret(c, "access token: ")
         if token is None:
             return False
@@ -531,27 +524,21 @@ class HeimdallServer:
         if key_text is None:
             return False
 
-        acct = self.store.get_account(user_id) if USER_ID_RE.match(user_id) else None
-        usable = acct is not None and acct.status == APPROVED and acct.token is not None
-        async with self._kdf_sem:
-            # Always pay the scrypt cost so timing reveals nothing about the account.
-            token_ok = await asyncio.to_thread(
-                crypto.verify_token, token, acct.token if usable else self._dummy_token
-            )
+        acct = self.store.find_by_token(crypto.token_index(token)) if token else None
         priv = None
         secret = crypto.parse_secret(key_text)
-        if usable and token_ok and secret is not None:
-            priv = crypto.unwrap_with_secret(user_id, secret, acct.identity)
+        if acct is not None and acct.status == APPROVED and secret is not None:
+            priv = crypto.unwrap_with_secret(acct.user_id, secret, acct.identity)
         if priv is None:
             self._auth_failures.add(c.ip)
             c.send("! invalid credentials")
             return False
         self._auth_failures.clear(c.ip)
-        c.user_id = user_id
+        c.user_id = acct.user_id
         c.nickname = acct.nickname
         c.private_key = priv
-        c.token_digest = acct.token.digest
-        self.online[user_id].add(c)
+        c.token_digest = acct.token_index
+        self.online[acct.user_id].add(c)
         return True
 
     async def _status(self, c: Client) -> None:
@@ -596,10 +583,6 @@ class HeimdallServer:
         if not NICK_RE.match(nickname):
             c.send("! invalid nickname")
             return
-        if self.store.nickname_taken(nickname):
-            c.send("! nickname unavailable")
-            return
-
         admin_ident = self.store.get_admin()
         note = None
         if admin_ident is not None:
@@ -618,7 +601,7 @@ class HeimdallServer:
         if note:
             note_blob = crypto.seal(admin_ident.public_key, note.encode(), admin.note_aad(user_id))
         if not self.store.create_account(user_id, nickname, ident, int(time.time()), note_blob):
-            c.send("! nickname unavailable")
+            c.send("! could not create the request, try again")
             return
         self._requests[c.ip].append(time.monotonic())
         log.info("access request received")
@@ -631,7 +614,8 @@ class HeimdallServer:
         c.send("* SAVE YOUR KEY NOW. it is shown only once and the server cannot recover it.")
         c.send("* without it your account and messages are lost.")
         c.send("* check progress later with [s]tatus. once approved, the administrator")
-        c.send("* hands you your access token; log in with user id + access token + key.")
+        c.send("* hands you your access token; log in with access token + key.")
+        c.send("* others message you by user id (nicknames are not unique).")
         c.send("bye")
 
     def _logout(self, c: Client) -> None:
@@ -660,11 +644,15 @@ class HeimdallServer:
         elif cmd in ("msg", "m", "dm"):
             self._cmd_msg(c, arg)
         elif cmd == "whois":
-            acct = self.store.find_by_nickname(arg) if NICK_RE.match(arg) else None
-            if acct is None or acct.status != APPROVED:
+            matches = self.store.find_by_nickname(arg) if NICK_RE.match(arg) else []
+            matches = [a for a in matches if a.status == APPROVED]
+            if not matches:
                 c.send("! no such user")
             else:
-                c.send(f"* {_label(acct.nickname, acct.user_id)}")
+                if len(matches) > 1:
+                    c.send(f"* {len(matches)} users share this nickname - check the user id:")
+                for a in matches:
+                    c.send(f"* {_label(a.nickname, a.user_id)}")
         elif cmd in ("inbox", "i"):
             self._cmd_inbox(c)
         elif cmd in ("read", "r"):
