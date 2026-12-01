@@ -3,10 +3,11 @@
 Design
 ------
 * Every account owns an X25519 key pair.
-* The private key is never stored in the clear: it is wrapped with AES-256-GCM
-  under a key-encryption-key derived from the account password with scrypt.
-  A successful unwrap doubles as password verification, so no separate
-  password hash exists.
+* The private key is never stored in the clear. For users it is wrapped with
+  AES-256-GCM under a key derived (HKDF) from the user's 160-bit random *key*,
+  which the server generates, shows once, and never stores. For the admin it
+  is wrapped under a passphrase-derived (scrypt) key.
+* The admin-issued *access token* is stored only as a salted scrypt hash.
 * Messages are sealed to the recipient's public key (ECIES style:
   ephemeral X25519 -> HKDF-SHA256 -> AES-256-GCM). The sender's name and the
   body are inside the ciphertext. Anyone who steals the database (including
@@ -17,9 +18,13 @@ Design
 
 from __future__ import annotations
 
+import base64
+import binascii
 import datetime
 import hashlib
+import hmac
 import os
+import re
 from dataclasses import dataclass
 
 from cryptography import x509
@@ -40,7 +45,10 @@ SCRYPT_R = 8
 SCRYPT_P = 1
 _SCRYPT_MAXMEM = 128 * 1024 * 1024
 
-KEY_VERSION = 1
+KEY_VERSION = 1          # passphrase (scrypt) wrapped
+SECRET_KEY_VERSION = 2   # random-key (HKDF) wrapped
+TOKEN_N = 2**14
+SECRET_BYTES = 20        # 160-bit keys and tokens
 MSG_VERSION = 1
 
 _RAW = serialization.Encoding.Raw
@@ -159,10 +167,118 @@ def open_sealed(private_key: X25519PrivateKey, blob: bytes, aad: bytes) -> bytes
         return None
 
 
+# ------------------------------------------------------- generated secrets
+
+
+def _b32(data: bytes) -> str:
+    return base64.b32encode(data).decode("ascii").rstrip("=")
+
+
+def generate_secret(nbytes: int = SECRET_BYTES) -> str:
+    """Random secret formatted for humans: ``ABCD-EFGH-...`` (base32)."""
+    s = _b32(os.urandom(nbytes))
+    return "-".join(s[i : i + 4] for i in range(0, len(s), 4))
+
+
+def normalize_secret(text: str) -> str:
+    """Accept secrets with or without dashes/spaces, in any case."""
+    return re.sub(r"[\s-]", "", text).upper()
+
+
+def parse_secret(text: str, nbytes: int = SECRET_BYTES) -> bytes | None:
+    s = normalize_secret(text)
+    try:
+        raw = base64.b32decode(s + "=" * (-len(s) % 8))
+    except (binascii.Error, ValueError):
+        return None
+    return raw if len(raw) == nbytes else None
+
+
+def generate_user_id() -> str:
+    """8 lowercase base32 chars (40 random bits). Public address, not a secret."""
+    return _b32(os.urandom(5)).lower()
+
+
+# ---------------------------------------------------- key-wrapped identities
+
+
+def _secret_kek(user_id: str, secret: bytes, salt: bytes) -> bytes:
+    return HKDF(
+        algorithm=hashes.SHA256(),
+        length=32,
+        salt=salt,
+        info=b"heimdall/identity-kek/v2|" + user_id.encode("utf-8"),
+    ).derive(secret)
+
+
+def _secret_aad(user_id: str) -> bytes:
+    return b"heimdall/identity/v2|" + user_id.encode("utf-8")
+
+
+def wrap_with_secret(user_id: str, secret: bytes, private_key: X25519PrivateKey) -> WrappedIdentity:
+    salt = os.urandom(16)
+    raw = private_key.private_bytes(
+        _RAW, serialization.PrivateFormat.Raw, serialization.NoEncryption()
+    )
+    nonce = os.urandom(_NONCE_LEN)
+    ct = AESGCM(_secret_kek(user_id, secret, salt)).encrypt(nonce, raw, _secret_aad(user_id))
+    return WrappedIdentity(
+        public_key=_public_bytes(private_key.public_key()),
+        salt=salt,
+        kdf_n=0,
+        wrapped_private_key=bytes([SECRET_KEY_VERSION]) + nonce + ct,
+    )
+
+
+def unwrap_with_secret(
+    user_id: str, secret: bytes, identity: WrappedIdentity
+) -> X25519PrivateKey | None:
+    blob = identity.wrapped_private_key
+    if len(blob) < 1 + _NONCE_LEN + _TAG_LEN or blob[0] != SECRET_KEY_VERSION:
+        return None
+    try:
+        raw = AESGCM(_secret_kek(user_id, secret, identity.salt)).decrypt(
+            blob[1 : 1 + _NONCE_LEN], blob[1 + _NONCE_LEN :], _secret_aad(user_id)
+        )
+    except InvalidTag:
+        return None
+    priv = X25519PrivateKey.from_private_bytes(raw)
+    if _public_bytes(priv.public_key()) != identity.public_key:
+        return None
+    return priv
+
+
+def new_key_identity(user_id: str) -> tuple[str, X25519PrivateKey, WrappedIdentity]:
+    """Fresh key pair + fresh user key. Returns (key for the user, private key, stored form)."""
+    key_text = generate_secret()
+    priv = X25519PrivateKey.generate()
+    return key_text, priv, wrap_with_secret(user_id, parse_secret(key_text), priv)
+
+
+# ------------------------------------------------------------ access tokens
+
+
+@dataclass(frozen=True)
+class TokenHash:
+    salt: bytes
+    n: int
+    digest: bytes
+
+
+def hash_token(token: str, n: int | None = None) -> TokenHash:
+    n = n or TOKEN_N
+    salt = os.urandom(16)
+    return TokenHash(salt, n, derive_kek(normalize_secret(token), salt, n))
+
+
+def verify_token(token: str, th: TokenHash) -> bool:
+    return hmac.compare_digest(derive_kek(normalize_secret(token), th.salt, th.n), th.digest)
+
+
 # --------------------------------------------------------------------------- TLS
 
 
-def generate_self_signed_cert(cert_path: str, key_path: str, common_name: str = "heimdall") -> None:
+def generate_self_signed_cert(cert_path: str, key_path: str, common_name: str = "localhost") -> None:
     """Create a self-signed ECDSA P-256 certificate for the TLS listener."""
     key = ec.generate_private_key(ec.SECP256R1())
     name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, common_name)])

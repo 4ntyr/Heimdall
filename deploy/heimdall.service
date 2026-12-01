@@ -1,10 +1,17 @@
 # Install:
-#   sudo cp -r heimdall /opt/heimdall/            (the python package directory)
+#   sudo useradd --system --home /var/lib/heimdall --shell /usr/sbin/nologin heimdall
+#   sudo mkdir -p /opt/heimdall && sudo cp -r heimdall /opt/heimdall/
 #   sudo cp deploy/heimdall.service /etc/systemd/system/
-#   sudo systemctl daemon-reload && sudo systemctl enable --now heimdall
+#   sudo systemctl daemon-reload
+#   sudo install -d -o heimdall -g heimdall -m 700 /var/lib/heimdall
+#   cd /opt/heimdall && sudo -u heimdall python3 -m heimdall --data-dir /var/lib/heimdall admin-init
+#   sudo systemctl enable --now heimdall
 #
-# Runs as an unprivileged throwaway user that only holds the capability to
-# bind low ports. State (database + TLS key) lives in /var/lib/heimdall.
+# Admin commands must run as the same user so file ownership stays intact:
+#   cd /opt/heimdall && sudo -u heimdall python3 -m heimdall --data-dir /var/lib/heimdall pending
+#
+# Runs as an unprivileged user that only holds the capability to bind low
+# ports. State (database, TLS key, knock phrase) lives in /var/lib/heimdall.
 
 [Unit]
 Description=Heimdall netcat messaging service
@@ -18,7 +25,8 @@ ExecStart=/usr/bin/python3 -m heimdall --port 56 --data-dir /var/lib/heimdall
 Restart=on-failure
 RestartSec=3
 
-DynamicUser=yes
+User=heimdall
+Group=heimdall
 StateDirectory=heimdall
 StateDirectoryMode=0700
 AmbientCapabilities=CAP_NET_BIND_SERVICE
